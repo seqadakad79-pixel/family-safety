@@ -18,6 +18,11 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.provider.MediaStore
+import android.database.ContentObserver
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.*
@@ -40,6 +45,10 @@ class MainActivity : Activity(), LocationListener {
     private lateinit var sosInput: EditText
     private var lastLocation: Location? = null
     private var insideHome: Boolean? = null
+    private lateinit var autoGalleryText: TextView
+    private lateinit var screenText: TextView
+    private lateinit var screenPreview: ImageView
+    private var galleryObserver: ContentObserver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,7 +61,7 @@ class MainActivity : Activity(), LocationListener {
         updateBatteryLine()
     }
 
-    override fun onResume() { super.onResume(); if (sharingOn()) startLocation(); updateBatteryLine() }
+    override fun onResume() { super.onResume(); if (sharingOn()) startLocation(); updateBatteryLine(); scanNewPhotos(); updateAutoGalleryUi(); updateScreenUi() }
     override fun onPause() { super.onPause(); stopLocation() }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -120,12 +129,32 @@ class MainActivity : Activity(), LocationListener {
         photos.addView(button("Share selected photos", "#059669") { sharePhotos() })
         root.addView(photos)
 
+        val auto = card(); auto.addView(title("Auto gallery share"))
+        autoGalleryText = body(""); auto.addView(autoGalleryText)
+        val autoBtn = button("Turn auto gallery ON", "#2563EB") { toggleAutoGallery() }
+        autoBtn.id = 1002; auto.addView(autoBtn)
+        auto.addView(button("Remove auto-shared photos", "#DC2626") { removeAutoShared() })
+        auto.addView(body("Default OFF. Only if you turn it ON and allow photo access, new photos are added to the shared album. Pause or revoke anytime."))
+        root.addView(auto)
+
+        val screen = card(); screen.addView(title("Live screen share"))
+        screenText = body(""); screen.addView(screenText)
+        screenPreview = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(220)).apply { topMargin = dp(10) }
+            scaleType = ImageView.ScaleType.CENTER_INSIDE; visibility = View.GONE
+        }
+        screen.addView(screenPreview)
+        val screenBtn = button("Start live screen share", "#7C3AED") { startScreenShare() }
+        screenBtn.id = 1003; screen.addView(screenBtn)
+        screen.addView(body("You must tap Start and approve Android's screen dialog every session. It never starts by itself. A visible notification and Stop button stay on screen; pausing sharing also stops it."))
+        root.addView(screen)
+
         root.addView(TextView(this).apply {
-            text = "Created by Ruhan  •  v1.0"; gravity = Gravity.CENTER; textSize = 13f
+            text = "Created by Ruhan  •  v1.1"; gravity = Gravity.CENTER; textSize = 13f
             setTextColor(Color.parseColor("#64748B")); setPadding(0, dp(20), 0, 0)
         })
         setContentView(ScrollView(this).apply { addView(root) })
-        updateStatus()
+        updateStatus(); updateAutoGalleryUi(); updateScreenUi(); registerGalleryObserver()
     }
 
     private fun sharingOn() = prefs.getBoolean("sharing", false)
@@ -141,7 +170,7 @@ class MainActivity : Activity(), LocationListener {
     }
     private fun updateBatteryLine() { if (::statusText.isInitialized) updateStatus() }
     private fun updateStatus() {
-        statusText.text = "Battery ${battery()}%  •  Sharing ${if (sharingOn()) "ON" else "OFF (paused)"}"
+        statusText.text = "Battery ${battery()}%  •  Sharing ${if (sharingOn()) "ON" else "OFF (paused)"}  •  Auto gallery ${if (autoGalleryOn()) "ON" else "OFF"}  •  Screen ${if (ScreenShareService.active) "LIVE" else "off"}"
         findViewById<Button>(1001)?.text = if (sharingOn()) "Pause sharing" else "Turn sharing ON"
         if (!sharingOn()) locationText.text = "Location sharing is OFF. Your location is not shared."
     }
@@ -150,7 +179,7 @@ class MainActivity : Activity(), LocationListener {
     private fun toggleSharing() {
         saveSetup()
         if (sharingOn()) {
-            prefs.edit().putBoolean("sharing", false).apply(); stopLocation(); updateStatus(); toast("Sharing paused")
+            prefs.edit().putBoolean("sharing", false).apply(); stopLocation(); if (ScreenShareService.active) ScreenShareService.stop(this); updateStatus(); updateScreenUi(); toast("Sharing paused — screen share stopped")
         } else {
             if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 42)
@@ -162,6 +191,10 @@ class MainActivity : Activity(), LocationListener {
     }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 43) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) enableAutoGallery()
+            else { toast("Photo permission not granted. Auto gallery stays OFF."); updateAutoGalleryUi() }
+        }
         if (requestCode == 42) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) enableSharing()
             else toast("Location permission not granted. Sharing stays OFF.")
@@ -286,6 +319,18 @@ class MainActivity : Activity(), LocationListener {
     @Deprecated("deprecated")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 98) {
+            if (resultCode == RESULT_OK && data != null) {
+                val svc = Intent(this, ScreenShareService::class.java).apply {
+                    action = ScreenShareService.ACTION_START
+                    putExtra("resultCode", resultCode); putExtra("data", data)
+                }
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc) else startService(svc)
+                postUpdate("screen_sharing")
+                toast("Live screen share started — Stop anytime")
+            } else toast("Screen share not started. Consent is needed every session.")
+            updateScreenUi(); return
+        }
         if (requestCode != 99 || resultCode != RESULT_OK || data == null) return
         val list = photoUris()
         val uris = mutableListOf<Uri>()
@@ -324,5 +369,115 @@ class MainActivity : Activity(), LocationListener {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(i, "Share selected photos"))
+    }
+
+    // ---- Auto gallery share (consent toggle, default OFF) ----
+    private fun autoGalleryOn() = prefs.getBoolean("auto_gallery", false)
+    private fun photoPermission(): String =
+        if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+    private fun toggleAutoGallery() {
+        if (autoGalleryOn()) {
+            prefs.edit().putBoolean("auto_gallery", false).apply()
+            unregisterGalleryObserver(); updateAutoGalleryUi(); updateStatus()
+            toast("Auto gallery paused — no new photos will be added")
+        } else {
+            if (checkSelfPermission(photoPermission()) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(photoPermission()), 43)
+            else enableAutoGallery()
+        }
+    }
+    private fun enableAutoGallery() {
+        // Baseline = now: only photos taken after this moment auto-add.
+        prefs.edit().putBoolean("auto_gallery", true)
+            .putLong("auto_gallery_since", System.currentTimeMillis() / 1000).apply()
+        registerGalleryObserver(); updateAutoGalleryUi(); updateStatus()
+        toast("Auto gallery ON — new photos will be added to the shared album")
+    }
+    private fun registerGalleryObserver() {
+        if (galleryObserver != null || !autoGalleryOn()) return
+        galleryObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { scanNewPhotos() }
+        }
+        try { contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, galleryObserver!!) } catch (_: Exception) {}
+    }
+    private fun unregisterGalleryObserver() {
+        try { galleryObserver?.let { contentResolver.unregisterContentObserver(it) } } catch (_: Exception) {}
+        galleryObserver = null
+    }
+    private fun scanNewPhotos() {
+        if (!autoGalleryOn()) return
+        if (checkSelfPermission(photoPermission()) != PackageManager.PERMISSION_GRANTED) return
+        registerGalleryObserver()
+        val since = prefs.getLong("auto_gallery_since", 0L)
+        thread {
+            val found = mutableListOf<String>()
+            try {
+                contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    "${MediaStore.Images.Media.DATE_ADDED} > ?", arrayOf(since.toString()),
+                    "${MediaStore.Images.Media.DATE_ADDED} ASC"
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        found.add(Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString()).toString())
+                    }
+                }
+            } catch (_: Exception) {}
+            if (found.isEmpty()) return@thread
+            runOnUiThread {
+                if (!autoGalleryOn()) return@runOnUiThread
+                val list = photoUris()
+                val autoList = (prefs.getString("auto_photos", "") ?: "").split("\n").filter { it.isNotBlank() }.toMutableList()
+                var added = 0
+                for (u in found) if (!list.contains(u)) { list.add(u); autoList.add(u); added++ }
+                if (added > 0) {
+                    savePhotos(list)
+                    prefs.edit().putString("auto_photos", autoList.joinToString("\n")).apply()
+                    refreshPhotos(); updateAutoGalleryUi()
+                    notify("Auto gallery share", "$added new photo(s) added to your shared album")
+                }
+            }
+        }
+    }
+    private fun removeAutoShared() {
+        val autoList = (prefs.getString("auto_photos", "") ?: "").split("\n").filter { it.isNotBlank() }
+        if (autoList.isEmpty()) { toast("No auto-shared photos"); return }
+        val list = photoUris(); list.removeAll(autoList.toSet()); savePhotos(list)
+        prefs.edit().putString("auto_photos", "").apply()
+        refreshPhotos(); updateAutoGalleryUi(); toast("Auto-shared photos removed — sharing revoked")
+    }
+    private fun updateAutoGalleryUi() {
+        if (!::autoGalleryText.isInitialized) return
+        val count = (prefs.getString("auto_photos", "") ?: "").split("\n").count { it.isNotBlank() }
+        autoGalleryText.text = if (autoGalleryOn())
+            "Auto gallery is ON — new photos auto-add to the shared album ($count auto-shared). Turn OFF anytime to pause."
+        else "Auto gallery is OFF. Nothing is added automatically. ($count auto-shared earlier)"
+        findViewById<Button>(1002)?.text = if (autoGalleryOn()) "Pause auto gallery" else "Turn auto gallery ON"
+    }
+
+    // ---- Live screen share (tap Start + Android consent every session) ----
+    private fun startScreenShare() {
+        saveSetup()
+        if (ScreenShareService.active) { ScreenShareService.stop(this); postUpdate("screen_stopped"); updateScreenUi(); return }
+        if (!Settings.canDrawOverlays(this)) {
+            toast("Allow 'display over other apps' for the floating Stop button, then tap Start again")
+            try { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) } catch (_: Exception) {}
+            return
+        }
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        startActivityForResult(mpm.createScreenCaptureIntent(), 98)
+    }
+    private fun updateScreenUi() {
+        if (!::screenText.isInitialized) return
+        ScreenShareService.onStateChanged = { runOnUiThread { updateScreenUi(); updateStatus() } }
+        val live = ScreenShareService.active
+        screenText.text = if (live)
+            "LIVE — your screen is being shared in this session only. Stop anytime from here, the notification, or the floating Stop button."
+        else "Screen share is off. It starts only when you tap Start and approve Android's dialog."
+        findViewById<Button>(1003)?.text = if (live) "Stop live screen share" else "Start live screen share"
+        val frame = ScreenShareService.lastFrame
+        if (live && frame != null) { screenPreview.setImageBitmap(frame); screenPreview.visibility = View.VISIBLE }
+        else screenPreview.visibility = View.GONE
     }
 }

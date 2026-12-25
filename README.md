@@ -5,15 +5,18 @@ Transparent, consensual family safety app. English UI. Created by Ruhan.
 ## Consent rules
 - Visible app icon, pause sharing or uninstall anytime.
 - Location is shared only after the person using the phone turns sharing ON and grants Android location permission.
-- Photos are shared only when the person picks them in the system photo picker. No gallery-wide access. Remove any photo anytime to revoke it from the shared album list.
-- No call, message, typing, screen, or automatic photo access. No hiding.
+- Photos are shared only when the person picks them, or turns Auto gallery share ON (default OFF) and grants photo permission; then only new photos auto-add to the shared album, with visible status, pause/revoke anytime, and remove auto-shared anytime.
+- Live screen share starts only when the person taps Start and approves Android's MediaProjection dialog every session. Persistent notification + floating Stop while active; pausing sharing stops it. Never auto-starts, never hidden.
+- No call, message, typing, or covert access. No hiding.
 
-## Features (v1.0)
+## Features (v1.1)
 - Live location (own position, updates while sharing is ON)
 - Place alert: save Home place, arrival/departure notification on this phone
 - SOS: share current location by message/app, or call emergency contact
 - Battery status, Safe check-in
-- Shared photo album (user-selected photos only)
+- Shared photo album (user-selected photos)
+- Auto gallery share (opt-in toggle, default OFF, new photos only)
+- Live screen share session (per-session Android consent, visible Stop)
 - Optional family server URL: when set, the app posts location/check-in/SOS JSON to `<server>/api/update.php` and can fetch family members from `<server>/api/members.php?family_code=...`. See `server/` for a small PHP+MySQL backend following the InfinityFree pattern. Without a server the app runs in local/demo mode on this phone.
 
 ## Server setup (optional)

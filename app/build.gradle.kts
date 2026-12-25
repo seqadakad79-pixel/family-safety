@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.familysafety.app"
     compileSdk = 34
-    defaultConfig { applicationId = "com.familysafety.app"; minSdk = 24; targetSdk = 34; versionCode = 10; versionName = "1.0" }
+    defaultConfig { applicationId = "com.familysafety.app"; minSdk = 24; targetSdk = 34; versionCode = 11; versionName = "1.1" }
     buildTypes {
         debug { isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
         release { isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
