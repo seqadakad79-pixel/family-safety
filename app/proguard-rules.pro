@@ -1,0 +1,2 @@
+-keep class com.familysafety.app.** { *; }
+-dontwarn **
