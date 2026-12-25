@@ -24,6 +24,12 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Button
 import java.nio.ByteBuffer
+import android.util.Base64
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.concurrent.thread
 
 /**
  * Consensual live screen share session.
@@ -41,6 +47,9 @@ class ScreenShareService : Service() {
         @Volatile var frames = 0L
         @Volatile var lastFrame: Bitmap? = null
         @Volatile var onStateChanged: (() -> Unit)? = null
+        @Volatile var uploadedFrames = 0L
+        @Volatile var relayStatus = ""
+
         fun stop(ctx: Context) {
             try { ctx.startService(Intent(ctx, ScreenShareService::class.java).setAction(ACTION_STOP)) } catch (_: Exception) {}
         }
@@ -51,6 +60,9 @@ class ScreenShareService : Service() {
     private var reader: ImageReader? = null
     private var overlay: Button? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var lastUploadMs = 0L
+    @Volatile private var uploadBusy = false
+    private var uploadSeq = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -76,13 +88,17 @@ class ScreenShareService : Service() {
                 try {
                     val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                     frames++
-                    if (frames % 15L == 0L) { // keep a small live preview frame
+                    val now = System.currentTimeMillis()
+                    if (now - lastUploadMs >= 500L) { // ~2 fps relay + preview
+                        lastUploadMs = now
                         val plane = img.planes[0]
                         val rowStride = plane.rowStride; val pixelStride = plane.pixelStride
                         val buf: ByteBuffer = plane.buffer
-                        val bmp = Bitmap.createBitmap(rowStride / pixelStride, h, Bitmap.Config.ARGB_8888)
-                        bmp.copyPixelsFromBuffer(buf)
+                        val full = Bitmap.createBitmap(rowStride / pixelStride, h, Bitmap.Config.ARGB_8888)
+                        full.copyPixelsFromBuffer(buf)
+                        val bmp = if (full.width > w) Bitmap.createBitmap(full, 0, 0, w, h) else full
                         lastFrame = Bitmap.createScaledBitmap(bmp, w / 2, h / 2, true)
+                        uploadFrame(bmp)
                         handler.post { onStateChanged?.invoke() }
                     }
                     img.close()
@@ -92,7 +108,7 @@ class ScreenShareService : Service() {
                 "FamilySafetyScreen", w, h, metrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler
             )
-            active = true; frames = 0
+            active = true; frames = 0; uploadedFrames = 0; uploadSeq = 0; lastUploadMs = 0; relayStatus = relayConfigured()
             getSharedPreferences("family_safety", MODE_PRIVATE).edit()
                 .putBoolean("screen_active", true).apply()
             showFloatingStop()
@@ -148,6 +164,7 @@ class ScreenShareService : Service() {
     }
 
     private fun stopSession() {
+        if (active) postStopToRelay()
         active = false
         getSharedPreferences("family_safety", MODE_PRIVATE).edit()
             .putBoolean("screen_active", false).apply()
@@ -160,6 +177,71 @@ class ScreenShareService : Service() {
         onStateChanged?.invoke()
         try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         stopSelf()
+    }
+
+
+    private fun relayConfigured(): String {
+        val prefs = getSharedPreferences("family_safety", MODE_PRIVATE)
+        val server = prefs.getString("server", "") ?: ""
+        val family = prefs.getString("family", "") ?: ""
+        return if (server.isBlank() || family.isBlank())
+            "Preview only: add family server URL + family code so the second phone can watch."
+        else "Sending live frames to family server…"
+    }
+    private fun uploadFrame(bmp: Bitmap) {
+        if (uploadBusy) return
+        val prefs = getSharedPreferences("family_safety", MODE_PRIVATE)
+        val server = (prefs.getString("server", "") ?: "").trimEnd('/')
+        val family = prefs.getString("family", "") ?: ""
+        if (server.isBlank() || family.isBlank()) { relayStatus = relayConfigured(); return }
+        uploadBusy = true
+        val seq = ++uploadSeq
+        val device = prefs.getString("device_id", "") ?: ""
+        val name = prefs.getString("name", "Family member") ?: "Family member"
+        thread {
+            try {
+                val targetW = 540
+                val targetH = (bmp.height * targetW / bmp.width).coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
+                val body = JSONObject().apply {
+                    put("family_code", family); put("device_id", device); put("name", name)
+                    put("seq", seq); put("image_base64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                }.toString()
+                val c = URL("$server/api/frame.php").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 8000; c.readTimeout = 8000
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write(body.toByteArray()) }
+                val code = c.responseCode
+                try { c.inputStream.bufferedReader().readText() } catch (_: Exception) {}
+                c.disconnect()
+                if (code in 200..299) { uploadedFrames++; relayStatus = "Live on family server — second phone can tap Watch Live." }
+                else relayStatus = "Server rejected frame (HTTP $code). Check server URL / frame.php upload."
+            } catch (e: Exception) {
+                relayStatus = "Could not reach family server. Check internet + server URL."
+            } finally { uploadBusy = false }
+        }
+    }
+    private fun postStopToRelay() {
+        val prefs = getSharedPreferences("family_safety", MODE_PRIVATE)
+        val server = (prefs.getString("server", "") ?: "").trimEnd('/')
+        val family = prefs.getString("family", "") ?: ""
+        if (server.isBlank() || family.isBlank()) return
+        val body = JSONObject().apply {
+            put("family_code", family); put("device_id", prefs.getString("device_id", ""))
+            put("name", prefs.getString("name", "Family member")); put("action", "stop")
+        }.toString()
+        thread {
+            try {
+                val c = URL("$server/api/frame.php").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 8000; c.readTimeout = 8000
+                c.setRequestProperty("Content-Type", "application/json")
+                c.outputStream.use { it.write(body.toByteArray()) }
+                try { c.inputStream.bufferedReader().readText() } catch (_: Exception) {}
+                c.disconnect()
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onDestroy() { if (active) stopSession(); super.onDestroy() }
