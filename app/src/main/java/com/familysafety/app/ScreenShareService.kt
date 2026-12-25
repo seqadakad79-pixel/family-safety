@@ -19,6 +19,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.BatteryManager
+import android.content.IntentFilter
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
@@ -49,6 +52,12 @@ class ScreenShareService : Service() {
         @Volatile var onStateChanged: (() -> Unit)? = null
         @Volatile var uploadedFrames = 0L
         @Volatile var relayStatus = ""
+        @Volatile var uploadedBytes = 0L
+        @Volatile var uploadKbps = 0
+        @Volatile var qualityLabel = "Medium 540p"
+        @Volatile var effectiveFps = 0.0
+        @Volatile var reconnectAttempts = 0
+        @Volatile var batteryPaused = false
 
         fun stop(ctx: Context) {
             try { ctx.startService(Intent(ctx, ScreenShareService::class.java).setAction(ACTION_STOP)) } catch (_: Exception) {}
@@ -63,6 +72,9 @@ class ScreenShareService : Service() {
     private var lastUploadMs = 0L
     @Volatile private var uploadBusy = false
     private var uploadSeq = 0L
+    private var adaptiveLevel = 1 // 0 Low, 1 Medium, 2 High (capped by user choice)
+    private var nextRetryMs = 0L
+    private var sessionStartMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,14 +94,15 @@ class ScreenShareService : Service() {
                 override fun onStop() { stopSession() }
             }, handler)
             val metrics = resources.displayMetrics
-            val w = metrics.widthPixels / 2; val h = metrics.heightPixels / 2
+            val w = minOf(metrics.widthPixels, 900)
+            val h = (metrics.heightPixels.toLong() * w / metrics.widthPixels).toInt().coerceAtLeast(1)
             reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             reader?.setOnImageAvailableListener({ r ->
                 try {
                     val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                     frames++
                     val now = System.currentTimeMillis()
-                    if (now - lastUploadMs >= 500L) { // ~2 fps relay + preview
+                    if (now - lastUploadMs >= frameIntervalMs()) { // adaptive relay + preview
                         lastUploadMs = now
                         val plane = img.planes[0]
                         val rowStride = plane.rowStride; val pixelStride = plane.pixelStride
@@ -97,7 +110,7 @@ class ScreenShareService : Service() {
                         val full = Bitmap.createBitmap(rowStride / pixelStride, h, Bitmap.Config.ARGB_8888)
                         full.copyPixelsFromBuffer(buf)
                         val bmp = if (full.width > w) Bitmap.createBitmap(full, 0, 0, w, h) else full
-                        lastFrame = Bitmap.createScaledBitmap(bmp, w / 2, h / 2, true)
+                        lastFrame = Bitmap.createScaledBitmap(bmp, 270, (270 * h / w).coerceAtLeast(1), true)
                         uploadFrame(bmp)
                         handler.post { onStateChanged?.invoke() }
                     }
@@ -108,7 +121,7 @@ class ScreenShareService : Service() {
                 "FamilySafetyScreen", w, h, metrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, handler
             )
-            active = true; frames = 0; uploadedFrames = 0; uploadSeq = 0; lastUploadMs = 0; relayStatus = relayConfigured()
+            active = true; frames = 0; uploadedFrames = 0; uploadedBytes = 0; uploadKbps = 0; reconnectAttempts = 0; batteryPaused = false; uploadSeq = 0; lastUploadMs = 0; nextRetryMs = 0; sessionStartMs = System.currentTimeMillis(); adaptiveLevel = userQualityLevel(); relayStatus = relayConfigured()
             getSharedPreferences("family_safety", MODE_PRIVATE).edit()
                 .putBoolean("screen_active", true).apply()
             showFloatingStop()
@@ -188,26 +201,59 @@ class ScreenShareService : Service() {
             "Preview only: add family server URL + family code so the second phone can watch."
         else "Sending live frames to family server…"
     }
+    private fun userQualityLevel(): Int =
+        when (getSharedPreferences("family_safety", MODE_PRIVATE).getString("live_quality", "medium")) {
+            "low" -> 0; "high" -> 2; else -> 1
+        }
+    private fun frameIntervalMs(): Long = when (adaptiveLevel) { 0 -> 1000L; 2 -> 350L; else -> 500L }
+    private fun batterySaverActive(): Boolean {
+        val prefs = getSharedPreferences("family_safety", MODE_PRIVATE)
+        if (!prefs.getBoolean("battery_saver_pause", true)) return false
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm?.isPowerSaveMode == true) return true
+        val bm = getSystemService(BatteryManager::class.java)
+        val level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        return level in 0..15 && !charging
+    }
     private fun uploadFrame(bmp: Bitmap) {
         if (uploadBusy) return
+        val now = System.currentTimeMillis()
+        if (batterySaverActive()) {
+            if (!batteryPaused) { batteryPaused = true; relayStatus = "Paused by Battery Saver — live view resumes automatically when Battery Saver is off or charging."; handler.post { onStateChanged?.invoke() } }
+            return
+        }
+        if (batteryPaused) { batteryPaused = false; relayStatus = "Battery Saver off — live view resumed." }
+        if (now < nextRetryMs) return
         val prefs = getSharedPreferences("family_safety", MODE_PRIVATE)
         val server = (prefs.getString("server", "") ?: "").trimEnd('/')
         val family = prefs.getString("family", "") ?: ""
         if (server.isBlank() || family.isBlank()) { relayStatus = relayConfigured(); return }
+        // Adaptive: never above the user's selected quality.
+        adaptiveLevel = minOf(adaptiveLevel, userQualityLevel())
+        val level = adaptiveLevel
+        val targetW = when (level) { 0 -> 360; 2 -> 720; else -> 540 }
+        val jpegQ = when (level) { 0 -> 45; 2 -> 70; else -> 55 }
+        qualityLabel = when (level) { 0 -> "Low 360p"; 2 -> "High 720p"; else -> "Medium 540p" } +
+            if (level < userQualityLevel()) " (auto-lowered for your connection)" else ""
         uploadBusy = true
         val seq = ++uploadSeq
         val device = prefs.getString("device_id", "") ?: ""
         val name = prefs.getString("name", "Family member") ?: "Family member"
         thread {
+            val started = System.currentTimeMillis()
             try {
-                val targetW = 540
                 val targetH = (bmp.height * targetW / bmp.width).coerceAtLeast(1)
                 val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
                 val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
+                scaled.compress(Bitmap.CompressFormat.JPEG, jpegQ, out)
+                val bytes = out.toByteArray()
                 val body = JSONObject().apply {
                     put("family_code", family); put("device_id", device); put("name", name)
-                    put("seq", seq); put("image_base64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                    put("seq", seq); put("width", targetW); put("height", targetH)
+                    put("image_base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
                 }.toString()
                 val c = URL("$server/api/frame.php").openConnection() as HttpURLConnection
                 c.requestMethod = "POST"; c.doOutput = true; c.connectTimeout = 8000; c.readTimeout = 8000
@@ -216,11 +262,31 @@ class ScreenShareService : Service() {
                 val code = c.responseCode
                 try { c.inputStream.bufferedReader().readText() } catch (_: Exception) {}
                 c.disconnect()
-                if (code in 200..299) { uploadedFrames++; relayStatus = "Live on family server — second phone can tap Watch Live." }
-                else relayStatus = "Server rejected frame (HTTP $code). Check server URL / frame.php upload."
+                val took = (System.currentTimeMillis() - started).coerceAtLeast(1)
+                if (code in 200..299) {
+                    uploadedFrames++; uploadedBytes += body.length
+                    uploadKbps = (body.length * 8 / took).toInt()
+                    reconnectAttempts = 0; nextRetryMs = 0
+                    val elapsedSec = ((System.currentTimeMillis() - sessionStartMs) / 1000.0).coerceAtLeast(1.0)
+                    effectiveFps = uploadedFrames / elapsedSec
+                    // Adapt to measured upload speed.
+                    if (took > 1400 && adaptiveLevel > 0) adaptiveLevel--
+                    else if (took < 450 && adaptiveLevel < userQualityLevel()) adaptiveLevel++
+                    relayStatus = "Live on family server — second phone can tap Watch Live."
+                } else {
+                    reconnectAttempts++
+                    val backoff = minOf(15000L, 1000L shl minOf(reconnectAttempts, 4))
+                    nextRetryMs = System.currentTimeMillis() + backoff
+                    if (adaptiveLevel > 0) adaptiveLevel--
+                    relayStatus = "Server rejected frame (HTTP $code). Reconnecting automatically in ${backoff / 1000}s (attempt $reconnectAttempts)…"
+                }
             } catch (e: Exception) {
-                relayStatus = "Could not reach family server. Check internet + server URL."
-            } finally { uploadBusy = false }
+                reconnectAttempts++
+                val backoff = minOf(15000L, 1000L shl minOf(reconnectAttempts, 4))
+                nextRetryMs = System.currentTimeMillis() + backoff
+                if (adaptiveLevel > 0) adaptiveLevel--
+                relayStatus = "Connection lost. Reconnecting automatically in ${backoff / 1000}s (attempt $reconnectAttempts)…"
+            } finally { uploadBusy = false; handler.post { onStateChanged?.invoke() } }
         }
     }
     private fun postStopToRelay() {

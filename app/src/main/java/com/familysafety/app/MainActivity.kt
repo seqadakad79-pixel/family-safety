@@ -27,6 +27,11 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.WindowManager
+import android.app.Dialog
+import android.graphics.Matrix
 import android.widget.*
 import android.util.Base64
 import org.json.JSONObject
@@ -56,7 +61,14 @@ class MainActivity : Activity(), LocationListener {
     private lateinit var screenPreview: ImageView
     private var galleryObserver: ContentObserver? = null
     private lateinit var watchText: TextView
-    private lateinit var watchPreview: ImageView
+    private lateinit var watchPreview: ZoomImageView
+    private lateinit var qualityText: TextView
+    private var lastWatchBitmap: Bitmap? = null
+    private var watchBytes = 0L
+    private var watchFailures = 0
+    private var watchDelayMs = 500L
+    private var fullscreenImage: ZoomImageView? = null
+    private var fullscreenText: TextView? = null
     private lateinit var remotePhotoBox: LinearLayout
     private var watching = false
     private var watchBusy = false
@@ -64,7 +76,7 @@ class MainActivity : Activity(), LocationListener {
     private var lastWatchAt = 0L
     private val watchHandler = Handler(Looper.getMainLooper())
     private val watchRunnable = object : Runnable {
-        override fun run() { if (watching) { pollLiveFrame(); watchHandler.postDelayed(this, 700L) } }
+        override fun run() { if (watching) { pollLiveFrame(); watchHandler.postDelayed(this, watchDelayMs) } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,6 +136,51 @@ class MainActivity : Activity(), LocationListener {
         setup.addView(body("Both people must agree. Use the same family code on both phones."))
         root.addView(setup)
 
+        val screen = card(); screen.addView(title("★ Live View — share your screen"))
+        screenText = body(""); screen.addView(screenText)
+        screenPreview = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(220)).apply { topMargin = dp(10) }
+            scaleType = ImageView.ScaleType.CENTER_INSIDE; visibility = View.GONE
+        }
+        screen.addView(screenPreview)
+        qualityText = body(""); screen.addView(qualityText)
+        val qRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Low 360p" to "low", "Medium 540p" to "medium", "High 720p" to "high").forEach { (label, value) ->
+            val b = button(label, "#2563EB") {
+                prefs.edit().putString("live_quality", value).apply(); updateQualityUi()
+                toast("Live quality: $label (auto-adjusts to your connection)")
+            }
+            b.layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { topMargin = dp(8); rightMargin = dp(4) }
+            b.textSize = 13f; qRow.addView(b)
+        }
+        screen.addView(qRow)
+        val battBtn = button("Battery Saver pause: ON", "#059669") {
+            val on = !prefs.getBoolean("battery_saver_pause", true)
+            prefs.edit().putBoolean("battery_saver_pause", on).apply(); updateQualityUi()
+            toast(if (on) "Live view will pause in Battery Saver" else "Battery Saver pause off")
+        }
+        battBtn.id = 1005; screen.addView(battBtn)
+        val screenBtn = button("Start live screen share", "#7C3AED") { startScreenShare() }
+        screenBtn.id = 1003; screen.addView(screenBtn)
+        screen.addView(body("You must tap Start and approve Android's screen dialog every session. It never starts by itself. A visible notification and Stop button stay on screen; pausing sharing also stops it."))
+        root.addView(screen)
+
+        val watch = card(); watch.addView(title("★ Watch Live View"))
+        watchText = body("Watch the other phone's live screen share. They must tap Start and approve Android's dialog; you need the same server URL + family code and internet.")
+        watch.addView(watchText)
+        watchPreview = ZoomImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(420)).apply { topMargin = dp(10) }
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0F172A"))
+        }
+        watch.addView(watchPreview)
+        val watchBtn = button("Watch Live", "#059669") { toggleWatch() }
+        watchBtn.id = 1004; watch.addView(watchBtn)
+        watch.addView(button("Fullscreen  •  pinch to zoom", "#2563EB") { openFullscreen() })
+        watch.addView(body("Adaptive quality up to 720p. Usually 1–3 seconds behind; speed depends on both phones' internet. Pinch the picture to zoom, drag to move. Screen stays on while watching."))
+        root.addView(watch)
+
+
         val loc = card(); loc.addView(title("Live location"))
         locationText = body("Location sharing is OFF."); loc.addView(locationText)
         val shareBtn = button(if (sharingOn()) "Pause sharing" else "Turn sharing ON", "#059669") { toggleSharing() }
@@ -157,38 +214,12 @@ class MainActivity : Activity(), LocationListener {
         auto.addView(body("Default OFF. Only if you turn it ON and allow photo access, new photos are added to the shared album. Pause or revoke anytime."))
         root.addView(auto)
 
-        val screen = card(); screen.addView(title("Live screen share"))
-        screenText = body(""); screen.addView(screenText)
-        screenPreview = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, dp(220)).apply { topMargin = dp(10) }
-            scaleType = ImageView.ScaleType.CENTER_INSIDE; visibility = View.GONE
-        }
-        screen.addView(screenPreview)
-        val screenBtn = button("Start live screen share", "#7C3AED") { startScreenShare() }
-        screenBtn.id = 1003; screen.addView(screenBtn)
-        screen.addView(body("You must tap Start and approve Android's screen dialog every session. It never starts by itself. A visible notification and Stop button stay on screen; pausing sharing also stops it."))
-        root.addView(screen)
-
-        val watch = card(); watch.addView(title("Watch live"))
-        watchText = body("Watch the other phone's live screen share. They must tap Start and approve Android's dialog; you need the same server URL + family code and internet.")
-        watch.addView(watchText)
-        watchPreview = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, dp(420)).apply { topMargin = dp(10) }
-            scaleType = ImageView.ScaleType.CENTER_INSIDE; visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#0F172A"))
-        }
-        watch.addView(watchPreview)
-        val watchBtn = button("Watch Live", "#059669") { toggleWatch() }
-        watchBtn.id = 1004; watch.addView(watchBtn)
-        watch.addView(body("About 2 frames per second, usually 1–3 seconds behind. Uses mobile data while watching."))
-        root.addView(watch)
-
         root.addView(TextView(this).apply {
-            text = "Created by Ruhan  •  v1.2"; gravity = Gravity.CENTER; textSize = 13f
+            text = "Created by Ruhan  •  v1.3"; gravity = Gravity.CENTER; textSize = 13f
             setTextColor(Color.parseColor("#64748B")); setPadding(0, dp(20), 0, 0)
         })
         setContentView(ScrollView(this).apply { addView(root) })
-        updateStatus(); updateAutoGalleryUi(); updateScreenUi(); registerGalleryObserver(); refreshRemotePhotos()
+        updateStatus(); updateAutoGalleryUi(); updateScreenUi(); updateQualityUi(); registerGalleryObserver(); refreshRemotePhotos()
     }
 
     private fun sharingOn() = prefs.getBoolean("sharing", false)
@@ -509,7 +540,7 @@ class MainActivity : Activity(), LocationListener {
         ScreenShareService.onStateChanged = { runOnUiThread { updateScreenUi(); updateStatus() } }
         val live = ScreenShareService.active
         screenText.text = if (live)
-            "LIVE — your screen is being shared in this session only. Stop anytime from here, the notification, or the floating Stop button.\n${ScreenShareService.relayStatus} (${ScreenShareService.uploadedFrames} frames sent)"
+            "LIVE — your screen is being shared in this session only. Stop anytime from here, the notification, or the floating Stop button.\n${ScreenShareService.relayStatus}\nQuality ${ScreenShareService.qualityLabel} • %.1f fps • upload ${ScreenShareService.uploadKbps} kbps • ${ScreenShareService.uploadedFrames} frames • %.1f MB sent".format(ScreenShareService.effectiveFps, ScreenShareService.uploadedBytes / 1048576.0)
         else "Screen share is off. It starts only when you tap Start and approve Android's dialog. The second phone watches with Watch Live (same server + family code, internet needed)."
         findViewById<Button>(1003)?.text = if (live) "Stop live screen share" else "Start live screen share"
         val frame = ScreenShareService.lastFrame
@@ -526,7 +557,8 @@ class MainActivity : Activity(), LocationListener {
             watchText.text = "Add the family server URL + family code above (same on both phones), then tap Watch Live."
             toast("Server URL + family code needed to watch live"); return
         }
-        watching = true; lastWatchSeq = -1L
+        watching = true; lastWatchSeq = -1L; watchBytes = 0; watchFailures = 0; watchDelayMs = 500L
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         findViewById<Button>(1004)?.text = "Stop watching"
         watchText.text = "Connecting… waiting for the other phone to start live screen share."
         watchHandler.removeCallbacks(watchRunnable); watchHandler.post(watchRunnable)
@@ -534,6 +566,7 @@ class MainActivity : Activity(), LocationListener {
     private fun stopWatching() {
         if (!watching) return
         watching = false; watchHandler.removeCallbacks(watchRunnable)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (::watchPreview.isInitialized) watchPreview.visibility = View.GONE
         if (::watchText.isInitialized) watchText.text = "Watching stopped."
         findViewById<Button>(1004)?.text = "Watch Live"
@@ -561,7 +594,11 @@ class MainActivity : Activity(), LocationListener {
                         val b64 = json.optString("image_base64")
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
                         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        if (bmp != null) { watchPreview.setImageBitmap(bmp); watchPreview.visibility = View.VISIBLE }
+                        watchBytes += txt.length; watchFailures = 0; watchDelayMs = 500L
+                        if (bmp != null) {
+                            lastWatchBitmap = bmp; watchPreview.setImageBitmap(bmp); watchPreview.visibility = View.VISIBLE
+                            fullscreenImage?.setImageBitmap(bmp)
+                        }
                         val seq = json.optLong("seq"); val now = System.currentTimeMillis()
                         var fps = ""
                         if (lastWatchSeq >= 0 && seq > lastWatchSeq && now > lastWatchAt) {
@@ -569,15 +606,57 @@ class MainActivity : Activity(), LocationListener {
                             fps = " • %.1f fps".format(f)
                         }
                         lastWatchSeq = seq; lastWatchAt = now
-                        watchText.text = "LIVE from ${json.optString("name", "Family member")} • ${json.optInt("age_sec")}s behind$fps"
+                        val stats = "LIVE from ${json.optString("name", "Family member")} • ${json.optInt("age_sec")}s behind$fps • ${bmp?.width ?: 0}×${bmp?.height ?: 0} • ${bytes.size / 1024} KB/frame • %.1f MB received".format(watchBytes / 1048576.0)
+                        watchText.text = stats; fullscreenText?.text = stats
                     }
                 }
             } catch (e: Exception) {
-                runOnUiThread { if (watching) watchText.text = "Could not reach family server. Check internet + server URL." }
+                watchFailures++
+                watchDelayMs = minOf(10000L, 500L shl minOf(watchFailures, 4))
+                runOnUiThread { if (watching) {
+                    val msg = "Connection lost — reconnecting automatically… (attempt $watchFailures, retry in ${watchDelayMs / 1000}s)"
+                    watchText.text = msg; fullscreenText?.text = msg
+                } }
             } finally { watchBusy = false }
         }
     }
 
+
+    private fun updateQualityUi() {
+        if (!::qualityText.isInitialized) return
+        val q = when (prefs.getString("live_quality", "medium")) {
+            "low" -> "Low 360p — least data"; "high" -> "High 720p — clearest, most data"; else -> "Medium 540p — balanced"
+        }
+        qualityText.text = "Live quality: $q. It auto-lowers if upload is slow and rises again when the connection improves."
+        findViewById<Button>(1005)?.text = "Battery Saver pause: ${if (prefs.getBoolean("battery_saver_pause", true)) "ON" else "OFF"}"
+    }
+    private fun openFullscreen() {
+        val bmp = lastWatchBitmap
+        if (bmp == null) { toast("Tap Watch Live first — fullscreen opens when the live picture arrives"); return }
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val layout = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val img = ZoomImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setImageBitmap(bmp)
+        }
+        val stats = TextView(this).apply {
+            text = watchText.text; setTextColor(Color.WHITE); textSize = 13f
+            setPadding(dp(14), dp(10), dp(14), dp(10)); setBackgroundColor(Color.parseColor("#AA000000"))
+            layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.TOP)
+        }
+        val close = Button(this).apply {
+            text = "✕ Close fullscreen"; isAllCaps = false
+            layoutParams = FrameLayout.LayoutParams(-2, dp(52), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(24) }
+            setOnClickListener { dialog.dismiss() }
+        }
+        layout.addView(img); layout.addView(stats); layout.addView(close)
+        dialog.setContentView(layout)
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        dialog.setOnDismissListener { fullscreenImage = null; fullscreenText = null }
+        fullscreenImage = img; fullscreenText = stats
+        dialog.show()
+        toast("Pinch to zoom • drag to move")
+    }
     // ---- Shared photo sync with family server ----
     private fun photoIdFor(uri: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(uri.toByteArray())
@@ -694,4 +773,53 @@ class MainActivity : Activity(), LocationListener {
         }
     }
 
+}
+
+/** ImageView with pinch zoom + drag pan for the live viewer. */
+class ZoomImageView(context: Context) : ImageView(context) {
+    private val matrix = Matrix()
+    private var scaleFactor = 1f
+    private var lastX = 0f; private var lastY = 0f
+    private val detector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+            scaleFactor = (scaleFactor * d.scaleFactor).coerceIn(1f, 5f)
+            applyMatrix(d.focusX, d.focusY); return true
+        }
+    })
+    init { scaleType = ScaleType.MATRIX }
+    override fun setImageBitmap(bm: Bitmap?) {
+        super.setImageBitmap(bm)
+        if (scaleFactor <= 1.01f) post { fitToView() }
+    }
+    private fun fitToView() {
+        val d = drawable ?: return
+        if (width == 0 || height == 0 || d.intrinsicWidth == 0) return
+        val s = minOf(width.toFloat() / d.intrinsicWidth, height.toFloat() / d.intrinsicHeight)
+        matrix.reset(); matrix.postScale(s, s)
+        matrix.postTranslate((width - d.intrinsicWidth * s) / 2f, (height - d.intrinsicHeight * s) / 2f)
+        imageMatrix = matrix
+    }
+    private fun applyMatrix(fx: Float, fy: Float) {
+        val d = drawable ?: return
+        if (d.intrinsicWidth == 0) return
+        val base = minOf(width.toFloat() / d.intrinsicWidth, height.toFloat() / d.intrinsicHeight)
+        val s = base * scaleFactor
+        matrix.reset(); matrix.postScale(s, s)
+        matrix.postTranslate(fx - d.intrinsicWidth * s / 2f, fy - d.intrinsicHeight * s / 2f)
+        imageMatrix = matrix
+    }
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        detector.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { lastX = event.x; lastY = event.y; parent?.requestDisallowInterceptTouchEvent(true) }
+            MotionEvent.ACTION_MOVE -> {
+                if (!detector.isInProgress && scaleFactor > 1.01f) {
+                    matrix.postTranslate(event.x - lastX, event.y - lastY); imageMatrix = matrix
+                }
+                lastX = event.x; lastY = event.y
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        return true
+    }
 }

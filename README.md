@@ -33,3 +33,12 @@ Transparent, consensual family safety app. English UI. Created by Ruhan.
 
 ## Build
 GitHub Actions builds `family-safety-debug-apk` on push to main.
+
+
+## Live View (main feature, v1.3)
+- Quality selector Low 360p / Medium 540p / High 720p; adaptive frame rate/resolution auto-lowers on slow upload and rises when it improves (never above the selected quality).
+- Auto-reconnect with backoff on both sharer and viewer; latency/fps/data/resolution shown live.
+- Fullscreen viewer with pinch zoom + drag; screen stays on while watching.
+- Battery Saver pause (toggle, default ON): pauses frame sending in Battery Saver or at ≤15% not charging, resumes automatically.
+- Consent unchanged: tap Start + Android dialog every session, persistent notification, floating Stop.
+- Honest limit: free frame relay, roughly 1-3s behind, not smooth video; High 720p uses the most data.
